@@ -1,9 +1,10 @@
-from flask import Flask, render_template, request, redirect, url_for
+from flask import Flask, jsonify, render_template, request, redirect, url_for
 from flask_pymongo import PyMongo
 from bson.objectid import ObjectId
 from dotenv import load_dotenv
 import certifi
 import os
+import pymongo
 
 # Load env vars
 load_dotenv()
@@ -58,6 +59,18 @@ def update_student(student_id):
 def delete_student(student_id):
     mongo.db.students.delete_one({"_id": ObjectId(student_id)})
     return redirect(url_for('index'))
+
+# Health check -> used by the pipeline to verify a deployment
+@app.route('/health')
+def health():
+    try:
+        with pymongo.timeout(5):
+            mongo.db.command("ping")
+        return jsonify(status="healthy", database="connected"), 200
+    except Exception:
+        app.logger.exception("Health check failed")
+        return jsonify(status="unhealthy", database="disconnected"), 503
+
 
 if __name__ == '__main__':
     app.run(host="0.0.0.0", debug=True, port=5000)

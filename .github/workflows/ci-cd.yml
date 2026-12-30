@@ -1,0 +1,248 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+
+# Never let two deployments run at the same time
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  APP_NAME: flask-practice
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  pipeline:
+    name: Test, build, push, deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      # ---------- 1. Checkout ----------
+      - name: "1. Checkout"
+        id: checkout
+        uses: actions/checkout@v7
+
+      # ---------- 2. Install ----------
+      - name: Set up Python
+        id: python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: "2. Install dependencies"
+        id: install
+        run: pip install -r requirements.txt
+
+      # ---------- 3. Test (a failure here stops everything below) ----------
+      - name: "3. Test"
+        id: test
+        run: python -m pytest -v
+
+      # ---------- 4. Build ----------
+      - name: "4. Build Docker image"
+        id: build
+        run: docker build -t "$APP_NAME:$IMAGE_TAG" .
+
+      # ---------- 5. Push to ECR ----------
+      - name: Configure AWS credentials
+        id: aws
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: "5. Push image to ECR"
+        id: push
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          IMAGE="$REGISTRY/$APP_NAME:$IMAGE_TAG"
+          docker tag "$APP_NAME:$IMAGE_TAG" "$IMAGE"
+          docker push "$IMAGE"
+
+      # ---------- 6. Deploy ----------
+      - name: "6. Deploy to EC2 over SSH"
+        id: deploy
+        timeout-minutes: 8
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          # Prepare the SSH connection. "ssh ec2" works in every later step too.
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          cat > ~/.ssh/config <<EOF
+          Host ec2
+            HostName $EC2_HOST
+            User $EC2_USER
+            IdentityFile ~/.ssh/deploy_key
+            StrictHostKeyChecking accept-new
+            ConnectTimeout 15
+          EOF
+
+          # Send the app's settings to a private file on the instance
+          printf 'MONGO_URI=%s\nSECRET_KEY=%s\n' "$MONGO_URI" "$SECRET_KEY" \
+            | ssh ec2 'umask 077 && cat > ~/app.env'
+
+          # Run the deployment on the instance
+          ssh ec2 bash -s -- "$REGISTRY" "$APP_NAME" "$IMAGE_TAG" "$AWS_REGION" <<'REMOTE'
+          set -euo pipefail
+          REGISTRY=$1; APP_NAME=$2; IMAGE_TAG=$3; AWS_REGION=$4
+          IMAGE="$REGISTRY/$APP_NAME:$IMAGE_TAG"
+
+          echo "Logging in to ECR with the instance's IAM role"
+          aws ecr get-login-password --region "$AWS_REGION" \
+            | docker login --username AWS --password-stdin "$REGISTRY"
+
+          echo "Pulling $IMAGE"
+          docker pull "$IMAGE"
+
+          if docker container inspect "$APP_NAME" >/dev/null 2>&1; then
+            echo "Replacing old container: $(docker container inspect -f '{{.Config.Image}}' "$APP_NAME")"
+            docker stop "$APP_NAME"
+            docker rm "$APP_NAME"
+          else
+            echo "No old container found, this is the first deployment"
+          fi
+
+          echo "Starting new container"
+          docker run -d \
+            --name "$APP_NAME" \
+            --restart unless-stopped \
+            --env-file ~/app.env \
+            -p 5000:5000 \
+            "$IMAGE"
+          REMOTE
+
+      # ---------- 7. Verify (the real success gate) ----------
+      - name: "7. Verify /health"
+        id: verify
+        timeout-minutes: 5
+        run: |
+          ssh ec2 bash -s -- "$APP_NAME" "$IMAGE_TAG" <<'REMOTE'
+          APP_NAME=$1; IMAGE_TAG=$2
+          for attempt in $(seq 1 12); do
+            if curl -fsS --max-time 10 http://localhost:5000/health; then
+              echo
+              RUNNING=$(docker container inspect -f '{{.Config.Image}}' "$APP_NAME")
+              echo "Healthy. Running image: $RUNNING"
+              [ "${RUNNING##*:}" = "$IMAGE_TAG" ] || { echo "Wrong version is running"; exit 1; }
+              docker image prune -af >/dev/null
+              exit 0
+            fi
+            echo "Attempt $attempt of 12: not healthy yet"
+            sleep 5
+          done
+          echo "App never became healthy. Container logs:"
+          docker logs --tail 50 "$APP_NAME" 2>&1
+          exit 1
+          REMOTE
+
+      # ---------- 8. Notify ----------
+      - name: Write success email
+        if: success()
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          cat > "$RUNNER_TEMP/email.txt" <<EOF
+          The new version is live and passed its health check.
+
+          Repository:   $GITHUB_REPOSITORY
+          Branch:       $GITHUB_REF_NAME
+          Commit SHA:   $GITHUB_SHA
+          Pushed by:    $GITHUB_ACTOR
+          Image tag:    $IMAGE_TAG
+          Image in ECR: $REGISTRY/$APP_NAME:$IMAGE_TAG
+          EC2 target:   $EC2_HOST
+          Application:  http://$EC2_HOST:5000
+
+          Pipeline run: $RUN_URL
+          EOF
+
+      - name: "8. Notify success"
+        if: success()
+        uses: dawidd6/action-send-mail@v25
+        with:
+          server_address: smtp.gmail.com
+          server_port: 465
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_PASSWORD }}
+          from: CI/CD Pipeline <${{ secrets.MAIL_USERNAME }}>
+          to: ${{ secrets.MAIL_TO }}
+          subject: "✅ SUCCESS: ${{ github.event.repository.name }} deployed to EC2 (${{ github.sha }})"
+          body: file://${{ runner.temp }}/email.txt
+
+      - name: Find the failed stage and write failure email
+        id: failed
+        if: failure()
+        env:
+          CHECKOUT: ${{ steps.checkout.outcome }}
+          PYTHON: ${{ steps.python.outcome }}
+          INSTALL: ${{ steps.install.outcome }}
+          TEST: ${{ steps.test.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          AWS: ${{ steps.aws.outcome }}
+          ECR: ${{ steps.ecr.outcome }}
+          PUSH: ${{ steps.push.outcome }}
+          DEPLOY: ${{ steps.deploy.outcome }}
+          VERIFY: ${{ steps.verify.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          STAGE="NOTIFY"; HINT="The deployment passed, but the success email could not be sent. Check the MAIL_ secrets."
+          case failure in
+            "$CHECKOUT")       STAGE="CHECKOUT"; HINT="The code could not be downloaded. Nothing was deployed." ;;
+            "$PYTHON"|"$INSTALL") STAGE="INSTALL"; HINT="Check requirements.txt. Nothing was deployed." ;;
+            "$TEST")           STAGE="TEST"; HINT="A pytest test failed, so nothing was built or deployed." ;;
+            "$BUILD")          STAGE="BUILD"; HINT="Check the Dockerfile. Nothing was deployed." ;;
+            "$AWS"|"$ECR"|"$PUSH") STAGE="PUSH"; HINT="Check the AWS secrets and the ECR repository. Nothing was deployed." ;;
+            "$DEPLOY")         STAGE="DEPLOY"; HINT="Check SSH access, Docker and the IAM role on the EC2 instance." ;;
+            "$VERIFY")         STAGE="DEPLOY (health check)"; HINT="The new container started but /health never passed. The container logs are in the run." ;;
+          esac
+          echo "stage=$STAGE" >> "$GITHUB_OUTPUT"
+          cat > "$RUNNER_TEMP/email.txt" <<EOF
+          The pipeline stopped at stage: $STAGE
+
+          What it means: $HINT
+
+          Repository:   $GITHUB_REPOSITORY
+          Branch:       $GITHUB_REF_NAME
+          Commit SHA:   $GITHUB_SHA
+          Pushed by:    $GITHUB_ACTOR
+          Image tag:    $IMAGE_TAG
+
+          Open the logs: $RUN_URL
+          EOF
+
+      - name: "8. Notify failure"
+        if: failure()
+        uses: dawidd6/action-send-mail@v25
+        with:
+          server_address: smtp.gmail.com
+          server_port: 465
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_PASSWORD }}
+          from: CI/CD Pipeline <${{ secrets.MAIL_USERNAME }}>
+          to: ${{ secrets.MAIL_TO }}
+          priority: high
+          subject: "❌ FAILED at ${{ steps.failed.outputs.stage }}: ${{ github.event.repository.name }} (${{ github.sha }})"
+          body: file://${{ runner.temp }}/email.txt

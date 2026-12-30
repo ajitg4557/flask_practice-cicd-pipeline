@@ -61,3 +61,30 @@ def test_delete_student(client):
     response = client.get(f'/delete/{student_id}', follow_redirects=True)
     assert response.status_code == 200
     assert b"Temp User" not in response.data
+
+
+def test_health_ok(client):
+    """Health check returns 200 when the database answers"""
+    response = client.get('/health')
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "healthy"
+
+
+def test_health_database_down(client, monkeypatch):
+    """Health check returns 503 when the database is unreachable"""
+    monkeypatch.setattr(mongo, "db", None)
+    response = client.get('/health')
+    assert response.status_code == 503
+    assert response.get_json()["status"] == "unhealthy"
+
+
+def test_add_student_missing_field(client):
+    """Adding a student without all the fields is rejected"""
+    response = client.post('/add', data={"name": "No Email"})
+    assert response.status_code == 400
+
+
+def test_unknown_page(client):
+    """A page that does not exist returns 404"""
+    response = client.get('/does-not-exist')
+    assert response.status_code == 404
